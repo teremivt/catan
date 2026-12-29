@@ -774,8 +774,7 @@ function publishPlayer(){
 }
 function touchUpdated(){
   var el = $("sb-clock"); if (!el || (S.game && S.phaseLobby === "playing")) return;
-  var d = new Date(), p = function(n){ return (n < 10 ? "0" : "") + n; };
-  el.textContent = "🕒 最終更新 " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  el.textContent = "最終更新：12月29日 17:27";
 }
 
 /* ================= サニタイズ ================= */
