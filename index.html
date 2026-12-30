@@ -150,7 +150,7 @@
         <input type="text" id="in-name" maxlength="12" placeholder="例：てれみ" autocomplete="off" value="">
         <p class="err" id="entry-err"></p>
         <button class="btn primary" id="btn-join">入室する！</button>
-        <p class="hint">🏠 部屋は1つだけ。入室コードはいらないよ。みんなそれぞれ自分のスマホ・PCでこのページを開いて入室してね。1人で遊びたいときは、入室後にCPUを足せるよ。</p>
+        <p class="hint">🏠 部屋は1つだけ。入室コードはいらないよ。みんなそれぞれ自分のスマホ・PCでこのページを開いて入室してね。1人で遊びたいときは、入室後にCPUを足せるよ。途中でリロードしても、同じ席に戻れるよ。</p>
       </div>
       <div class="card howto">
         <h2>📖 遊び方（簡易ルール）</h2>
@@ -698,12 +698,24 @@ function autoAdvanceTurn(state){
 <script>
 "use strict";
 /* ================= 自分と共有状態 ================= */
-var me = { id: rid(), name: "", joinTs: Date.now() };
+/* プレイヤー識別子は端末に保持する（localStorage）。
+   リロード・再入室しても同じIDを使い、前の自分の席・データに復帰する。
+   新しいIDを毎回作ると、リロードした人が別人として増殖してしまうため。 */
+function loadPlayerId(){
+  var fallbackId = rid() + rid();
+  try {
+    var savedId = localStorage.getItem("katan2-player-id");
+    if (savedId && typeof savedId === "string" && savedId.length >= 4) return savedId.slice(0, 40);
+    try { localStorage.setItem("katan2-player-id", fallbackId); } catch(e2){}
+    return fallbackId;
+  } catch(e){ return fallbackId; }
+}
+var me = { id: loadPlayerId(), name: "", joinTs: Date.now() };
 var players = {};   /* presence: id -> {id,name,joinTs,ts} */
 var S = { ver: VER, phaseLobby: "waiting", game: null, round: 1, stamp: 0, stampBy: "", seq: 0, hostId: "", cpus: [] };
-var stateReceived = false, seedTimer = null, joinedAt = Date.now(), autoResetChecked = false;
+var stateReceived = false, seedTimer = null, joinedAt = Date.now();
 var buildMode = null, lastPhaseKey = "", flashMsg = "", flashUntil = 0;
-var cpuTimer = null, endArmUntil = 0, againArmUntil = 0, recordedKey = "";
+var cpuTimer = null, recordedKey = "";
 var turnSeeded = false, wasMyTurn = false;
 
 /* ================= 成績（この端末のみ） ================= */
@@ -774,7 +786,8 @@ function publishPlayer(){
 }
 function touchUpdated(){
   var el = $("sb-clock"); if (!el || (S.game && S.phaseLobby === "playing")) return;
-  el.textContent = "最終更新：12月29日 17:27";
+  var d = new Date(), p = function(n){ return (n < 10 ? "0" : "") + n; };
+  el.textContent = "🕒 最終更新 " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
 }
 
 /* ================= サニタイズ ================= */
@@ -806,13 +819,17 @@ function sanitizeGame(d){
     hexes.push({ id: i, q: clampInt(h.q, -2, 2, 0), r: clampInt(h.r, -2, 2, 0), terrain: h.terrain, number: h.terrain === "desert" ? null : num });
   }
   if (d.players.length < 2 || d.players.length > 4) return null;
-  var ps = [];
+  var ps = [], seenPid = {};
   for (var j = 0; j < d.players.length; j++){
     var p = d.players[j];
     if (!p || typeof p.pid !== "string") return null;
-    ps.push({ pid: p.pid.slice(0, 40), name: guardName(p.name), isCpu: !!p.isCpu, resources: sanitizeBag(p.resources),
+    var pidKey = p.pid.slice(0, 40);
+    if (seenPid[pidKey]) continue; /* 同じ識別子の席は1つだけ（増殖した重複席は取り込まない） */
+    seenPid[pidKey] = 1;
+    ps.push({ pid: pidKey, name: guardName(p.name), isCpu: !!p.isCpu, resources: sanitizeBag(p.resources),
       settlements: sanitizeIntArr(p.settlements, 200), cities: sanitizeIntArr(p.cities, 200), roads: sanitizeIntArr(p.roads, 300), setupDone: !!p.setupDone });
   }
+  if (ps.length < 2 || ps.length > 4) return null;
   var phases = ["setup-settlement","setup-road","roll","build","finished"];
   var gains = null;
   if (d.lastGains && typeof d.lastGains === "object"){
@@ -895,8 +912,9 @@ function freshHumans(){
     .sort(function(a, b){ return a.joinTs - b.joinTs; });
 }
 function roster(){
-  var list = freshHumans().map(function(p){ return { pid: p.id, name: p.name, isCpu: false }; });
-  (S.cpus || []).forEach(function(c){ list.push({ pid: c.pid, name: c.name, isCpu: true }); });
+  var seen = {}, list = [];
+  freshHumans().forEach(function(p){ if (seen[p.id]) return; seen[p.id] = 1; list.push({ pid: p.id, name: p.name, isCpu: false }); });
+  (S.cpus || []).forEach(function(c){ if (seen[c.pid]) return; seen[c.pid] = 1; list.push({ pid: c.pid, name: c.name, isCpu: true }); });
   return list.slice(0, 4);
 }
 function mySeat(){
@@ -911,21 +929,38 @@ function isDriver(){
   if (S.hostId && humans.some(function(p){ return p.id === S.hostId; })) return S.hostId === me.id;
   return humans[0].id === me.id;
 }
+function resetRoomState(){
+  S.game = null; S.phaseLobby = "waiting"; S.cpus = []; S.hostId = ""; S.round = 1;
+  buildMode = null; recordedKey = "";
+  publishState();
+}
+/* 誰もいなくなった部屋を壊す判定。
+   「部屋の参加者（人間）が今この場に1人もいない」状態のまま残った
+   対戦・CPU・ロビー状態を、次に入った人／残っている人が初期状態に戻す。
+   自分がその対戦の参加者で在席している間は壊さない（リロード復帰の席を守る）。
+   接続直後は他の人のpresenceが届くまで少し待ってから判定する。 */
 function maybeAutoReset(){
-  if (autoResetChecked || !stateReceived) return;
-  /* 誰もいない部屋を引き継いだら自動リセット（前の試合が残っていたら片づける） */
-  if (S.game && S.hostId !== me.id && S.game.startedAt < joinedAt - 1000){
-    var others = freshHumans().filter(function(p){ return p.id !== me.id; });
+  if (!stateReceived || !me.name) return;
+  if (Date.now() - joinedAt < 3000) return;
+  var hasLeftover = !!S.game || S.phaseLobby === "playing" || (S.cpus && S.cpus.length > 0);
+  if (!hasLeftover) return;
+  var present = {};
+  freshHumans().forEach(function(p){ present[p.id] = 1; });
+  if (S.game){
     var gameHumans = S.game.players.filter(function(p){ return !p.isCpu; }).map(function(p){ return p.pid; });
-    var anyPresent = others.some(function(p){ return gameHumans.indexOf(p.id) >= 0; });
-    if (!anyPresent){
-      autoResetChecked = true;
-      S.game = null; S.phaseLobby = "waiting"; S.cpus = []; S.hostId = "";
-      publishState();
-    }
+    var anyGameHumanPresent = gameHumans.some(function(pid){ return !!present[pid]; });
+    if (anyGameHumanPresent) return; /* 参加者がまだいる（自分含む） */
+    /* 対戦の人間参加者が全員いなくなった → 部屋を壊して初期状態へ */
+    resetRoomState(); render(); return;
   }
+  /* 対戦はないがロビーの残骸（CPU・playing表示）だけ残っている場合:
+     ホストが不在で、自分以外の人間もいなければ片づける */
+  if (S.hostId && present[S.hostId]) return;
+  var othersPresent = freshHumans().some(function(p){ return p.id !== me.id; });
+  if (!othersPresent && S.hostId !== me.id) resetRoomState();
 }
 setTimeout(maybeAutoReset, 4000);
+setInterval(maybeAutoReset, 4000);
 
 /* ================= 進行操作 ================= */
 function flash(msg){ flashMsg = msg; flashUntil = Date.now() + 3500; render(); setTimeout(render, 3600); }
@@ -948,13 +983,6 @@ function startGame(){
 }
 function playAgain(){
   if (!S.game) return;
-  if (Date.now() > againArmUntil){
-    againArmUntil = Date.now() + 3000;
-    $("btn-again").textContent = "🔁 本当に最初からにする？（全員の対戦がリセットされるよ）";
-    setTimeout(function(){ againArmUntil = 0; render(); }, 3100);
-    return;
-  }
-  againArmUntil = 0;
   var fresh = {};
   freshHumans().forEach(function(p){ fresh[p.id] = true; });
   var r = S.game.players.map(function(p){
@@ -1382,10 +1410,7 @@ function renderActions(){
     + '<div class="trade-row"><select id="trade-give" aria-label="出す資源">' + optsGive + '</select><span style="font-weight:800">3枚 →</span><select id="trade-receive" aria-label="もらう資源">' + optsRecv + "</select>"
     + '<button class="btn green" id="btn-trade"' + (canTrade ? "" : " disabled") + ">交換する</button></div>"
     + (canTrade ? "" : '<p class="hint">同じ資源が3枚あると交換できるよ。</p>');
-  var armed = Date.now() < endArmUntil;
-  var canAny = buildable(g, seat, "road") || buildable(g, seat, "settlement") || buildable(g, seat, "city") || !!sg;
-  html += '<button class="btn ' + (armed ? "coral" : "primary") + '" id="btn-end" style="margin-top:12px">' + (armed ? "⏭️ 本当にターンを終わる？（建てられるものがあるよ）" : "⏭️ ターン終了") + "</button>";
-  if (canAny && !armed) html += '<p class="hint">建てられるものがあるときは、押し間違い防止で2回押す形になるよ。</p>';
+  html += '<button class="btn primary" id="btn-end" style="margin-top:12px">⏭️ ターン終了</button>';
   body.innerHTML = html;
 }
 function renderEnd(){
@@ -1416,7 +1441,7 @@ function renderEnd(){
     if (g.winner === seat) myTxt = "🎉 あなたの勝ち！" + myTxt;
   }
   $("end-stats").textContent = "対戦時間 " + dur + " ／ サイコロ合計 " + (g.rolls || 0) + "回 ／ いちばん出た目 " + bestSum + "（" + bestCnt + "回）" + myTxt;
-  if (Date.now() > againArmUntil) $("btn-again").textContent = "🔁 もう一度遊ぶ（全員いっしょに最初から）";
+  $("btn-again").textContent = "🔁 もう一度遊ぶ（全員いっしょに最初から）";
 }
 function renderLog(){
   var g = S.game, logs = g.log || [], seatName = seatNameOf();
@@ -1450,24 +1475,10 @@ $("btn-bot").addEventListener("click", function(){
   publishState(); render();
 });
 $("btn-reset").addEventListener("click", function(){
-  S.game = null; S.phaseLobby = "waiting"; S.cpus = []; S.hostId = "";
-  publishState(); render();
+  resetRoomState(); publishState(); render();
 });
-var resetArmUntil = 0;
 $("btn-reset2").addEventListener("click", function(){
-  if (Date.now() > resetArmUntil){
-    resetArmUntil = Date.now() + 3000;
-    $("btn-reset2").textContent = "🧹 本当にリセットする？（全員ロビーに戻るよ）";
-    setTimeout(function(){
-      resetArmUntil = 0;
-      var b = $("btn-reset2"); if (b) b.textContent = "🧹 部屋をリセット（ロビーに戻る）";
-    }, 3100);
-    return;
-  }
-  resetArmUntil = 0;
-  $("btn-reset2").textContent = "🧹 部屋をリセット（ロビーに戻る）";
-  S.game = null; S.phaseLobby = "waiting"; S.cpus = []; S.hostId = "";
-  publishState(); render();
+  resetRoomState(); publishState(); render();
 });
 $("lobby-list").addEventListener("click", function(e){
   var t = e.target && e.target.closest ? e.target.closest("[data-rmcpu]") : null;
@@ -1476,24 +1487,21 @@ $("lobby-list").addEventListener("click", function(e){
   S.cpus = (S.cpus || []).filter(function(c){ return c.pid !== pid; });
   publishState(); render();
 });
-var leaveArmUntil = 0;
 $("btn-leave").addEventListener("click", function(){
-  var inGameNow = S.phaseLobby === "playing" && !!S.game && S.game.phase !== "finished" && mySeat() >= 0;
-  if (inGameNow && Date.now() > leaveArmUntil){
-    leaveArmUntil = Date.now() + 3000;
-    $("btn-leave").textContent = "本当に出る？（対戦中は戻れないよ）";
-    setTimeout(function(){ $("btn-leave").textContent = "退室する"; }, 3100);
-    return;
-  }
   try {
     if (freshHumans().filter(function(p){ return p.id !== me.id; }).length === 0){
-      S.game = null; S.phaseLobby = "waiting"; S.cpus = []; S.hostId = "";
-      publishState();
+      /* 最後の1人が出たら部屋を壊して初期状態に戻す */
+      resetRoomState();
     }
     pub(baseTopic + "/player/" + me.id, null, true);
     if (client) client.end();
   } catch(e){}
   location.reload();
+});
+/* ページを閉じた／離れたときはpresenceを取り消す（残った人が空室判定できるように）。
+   リロード時は同じIDですぐ戻ってくるので、席はそのまま復帰する。 */
+window.addEventListener("pagehide", function(){
+  try { pub(baseTopic + "/player/" + me.id, null, true); } catch(e){}
 });
 $("board").addEventListener("click", function(e){
   var t = e.target;
@@ -1531,10 +1539,6 @@ $("panel-actions").addEventListener("click", function(e){
   }
   if (t.id === "btn-trade"){ commitMove({ type: "bankTrade", give: tradeGive, receive: tradeReceive }); return; }
   if (t.id === "btn-end"){
-    var g2 = S.game, seat = mySeat();
-    var canAny = buildable(g2, seat, "road") || buildable(g2, seat, "settlement") || buildable(g2, seat, "city") || !!suggestTrade(g2, seat);
-    if (canAny && Date.now() > endArmUntil){ endArmUntil = Date.now() + 3000; render(); setTimeout(render, 3100); return; }
-    endArmUntil = 0;
     commitMove({ type: "endTurn" });
   }
 });
